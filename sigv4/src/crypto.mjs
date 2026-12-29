@@ -1,11 +1,19 @@
 import { createHash, createHmac } from "node:crypto";
 
-export function sha256(bytes) {
+function hash(algorithm, bytes) {
   try {
-    return createHash("sha256").update(bytes).digest();
+    return createHash(algorithm).update(bytes).digest();
   } catch {
     return new Uint8Array();
   }
+}
+
+export function sha256(bytes) {
+  return hash("sha256", bytes);
+}
+
+export function md5(bytes) {
+  return hash("md5", bytes);
 }
 
 export function hmacSha256(key, bytes) {

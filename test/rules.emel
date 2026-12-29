@@ -1,0 +1,92 @@
+import Lib.{EndpointFailure}
+
+fn rules(branches: String) {
+  String.concat(
+    [
+      "{'version':'1.0','parameters':{",
+      "'Region':{'type':'String','required':true},",
+      "'UseFIPS':{'type':'Boolean','default':false},",
+      "'ResourceArnList':{'type':'stringArray'}},",
+      "'rules':[{'type':'tree','conditions':[",
+      "{'fn':'aws.partition','argv':[{'ref':'Region'}],'assign':'p'}],",
+      "'rules':[",
+      branches,
+      "]}]}",
+    ],
+  ).split("'").join("\"")
+}
+
+fn regional() {
+  "{'type':'endpoint','conditions':[],'endpoint':{'url':'https://service.{Region}.{p#dnsSuffix}'}}"
+}
+
+@test
+fn partition_and_scope() {
+  doc = rules(
+    String.concat(
+      [
+        "{'type':'endpoint','conditions':[",
+        "{'fn':'booleanEquals','argv':[{'ref':'UseFIPS'},true]}],",
+        "'endpoint':{'url':'https://special.{p#dualStackDnsSuffix}',",
+        "'properties':{'authSchemes':[{'name':'sigv4a'},",
+        "{'name':'sigv4','signingName':'special','signingRegion':'{p#implicitGlobalRegion}'}]}}},",
+        regional(),
+      ],
+    ),
+  )
+  unsigned = Lib.resolve_rules(doc, "", "cn-north-1", [])
+  assert unsigned.url == "https://service.cn-north-1.amazonaws.com.cn"
+  assert unsigned.signing_name == ""
+  assert unsigned.region == "cn-north-1"
+  assert unsigned.headers.is_empty()
+  signed = Lib.resolve_rules(doc, "default", "cn-north-1", [("UseFIPS", "true")])
+  assert signed.url == "https://special.api.amazonwebservices.com.cn"
+  assert signed.signing_name == "special"
+  assert Lib.resolve_rules(doc, "", "cn-north-1", [("UseFIPS", "true")]).signing_name == ""
+  assert signed.region == "cn-northwest-1"
+}
+
+@test
+fn resource_arn_list_preserves_order() {
+  doc = rules(
+    String.concat(
+      [
+        "{'type':'endpoint','conditions':[",
+        "{'fn':'isSet','argv':[{'ref':'ResourceArnList'}]},",
+        "{'fn':'getAttr','argv':[{'ref':'ResourceArnList'},'[0]'],'assign':'first'},",
+        "{'fn':'aws.parseArn','argv':[{'ref':'first'}],'assign':'arn'}],",
+        "'endpoint':{'url':'https://{arn#accountId}.ddb.{Region}.{p#dnsSuffix}'}},",
+        regional(),
+      ],
+    ),
+  )
+  arn = ("ResourceArnList", "arn:aws:dynamodb:us-east-1:123456789012:table/test")
+  table = ("ResourceArnList", "table-name")
+  assert Lib.resolve_rules(doc, "dynamodb", "us-east-1", [table, arn]).url
+    == "https://service.us-east-1.amazonaws.com"
+  assert Lib.resolve_rules(doc, "dynamodb", "us-east-1", [arn, table]).url
+    == "https://123456789012.ddb.us-east-1.amazonaws.com"
+}
+
+fn rejected(doc: String, params: List[(String, String)]) {
+  (Lib.resolve_rules(doc, "service", "us-east-1", params).url escape { EndpointFailure -> "" })
+    == ""
+}
+
+@test
+fn rejects_invalid_parameters_and_unsupported_rules() {
+  doc = rules(regional())
+  flag = ("UseFIPS", "true")
+  assert rejected(doc, [flag, flag])
+  assert rejected(doc, [("UseFIPS", "True")])
+  assert rejected(doc, [("Region", "us-west-2")])
+  assert rejected(doc, [("Unknown", "value")])
+  assert rejected("{", [])
+  [
+    "{'type':'error','conditions':[],'error':'stop'}",
+    "{'type':'tree','conditions':[{'fn':'unknown','argv':[]}],'rules':[]}",
+    "{'type':'endpoint','conditions':[],'endpoint':{'url':'https://example.org'}}",
+    "{'type':'endpoint','conditions':[],'endpoint':{'url':'https://{missing}.api.aws'}}",
+    "{'type':'endpoint','conditions':[],'endpoint':{'url':'https://test.api.aws','properties':{'authSchemes':[{'name':'sigv4a'}]}}}",
+  ].each(|bad| assert rejected(rules("#{bad},#{regional()}"), []))
+}

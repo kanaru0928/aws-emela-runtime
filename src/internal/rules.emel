@@ -1,0 +1,327 @@
+import Internal.Endpoint.{Unsupported}
+import SigV4.Text
+import SigV4.Url
+import Std.Dynamic.{Dynamic, Null, Bool, Text, Fields, Items, Number}
+import Std.Json
+import Std.Map.{Map}
+
+fn fields(value: Dynamic) -> Map[String, Dynamic] fails Unsupported {
+  value match {
+    Fields(obj) -> obj
+    _           -> fail Unsupported
+  }
+}
+
+fn items(value: Dynamic) -> List[Dynamic] fails Unsupported {
+  value match {
+    Items(xs) -> xs
+    _         -> fail Unsupported
+  }
+}
+
+fn string(value: Dynamic) -> String fails Unsupported {
+  value match {
+    Text(s) -> s
+    _       -> fail Unsupported
+  }
+}
+
+fn get(obj: Map[String, Dynamic], key: String) {
+  obj.get(key).or_fail(Unsupported)
+}
+
+fn parameters(defs: Map[String, Dynamic], region: String, pairs: List[(String, String)]) {
+  supplied = pairs.reverse().fold(Map.empty(), |acc, pair| {
+    (key, value) = pair
+    if (
+      key == "Endpoint"
+        || (key == "Region" && value != region)
+        || (key != "Region" && !defs.contains(key))
+    ) {
+      fail Unsupported
+    }
+    acc.insert(key, [value, ..acc.get(key).or([])])
+  })
+  defs.fold(Map.empty(), |acc, key, spec| {
+    defn = fields(spec)
+    kind = string(get(defn, "type")).to_ascii_lowercase()
+    input = supplied.get(key).or([])
+    value = (kind, input) match {
+      ("string", []) where key == "Region" -> Text(region)
+      (_, [])                              -> defn.get("default").or(Null)
+      ("string", [s])                      -> Text(s)
+      ("stringarray", xs)                  -> Items(xs.map(|v| Text(v)))
+      ("boolean", ["true"])                -> Bool(True)
+      ("boolean", ["false"])               -> Bool(False)
+      _                                    -> fail Unsupported
+    }
+    checked = (kind, value) match {
+      ("string", Text(_))       -> value
+      ("boolean", Bool(_))      -> value
+      ("stringarray", Items(_)) -> value
+      (_, Null) -> defn.get("required").or(Bool(False)) match {
+        Bool(False) -> Null
+        _           -> fail Unsupported
+      }
+      _                         -> fail Unsupported
+    }
+    acc.insert(key, checked)
+  })
+}
+
+fn partition(region: String) {
+  p = Endpoint.partition(region)
+  Dynamic.object(
+    [
+      ("name", Text(p.name)),
+      ("dnsSuffix", Text(p.dns)),
+      ("dualStackDnsSuffix", Text(p.dual)),
+      ("implicitGlobalRegion", Text(p.global_region)),
+      ("supportsFIPS", Bool(True)),
+      ("supportsDualStack", Bool(True)),
+    ],
+  )
+}
+
+fn template(s: String, env: Map[String, Dynamic]) {
+  parts = s.split("{")
+  first = parts.head().or_fail(Unsupported)
+  if first.contains("}") { fail Unsupported }
+  rest = parts.tail().map(|part| {
+    part.split("}") match {
+      [key, suffix] -> {
+        value = key.split("#") match {
+          [name]       -> get(env, name)
+          [name, attr] -> attribute(get(env, name), attr)
+          _            -> fail Unsupported
+        }
+        String.append(string(value), suffix)
+      }
+      _ -> fail Unsupported
+    }
+  })
+  String.concat([first, ..rest])
+}
+
+fn substring(s: String, a: Dynamic, b: Dynamic, reverse: Bool) {
+  start = Dynamic.int(a) escape { _ -> fail Unsupported }
+  end = Dynamic.int(b) escape { _ -> fail Unsupported }
+  if start < 0 || end <= start { fail Unsupported }
+  if end > s.length() || s.byte_size() != s.length() {
+    Null
+  } else {
+    offset = if reverse { s.length() - end } else { start }
+    Text(s.chars().drop(offset).take(end - start).join(""))
+  }
+}
+
+fn parse_arn(s: String) {
+  s.split(":") match {
+    ["arn", part, service, region, account, ..resource] where part != ""
+      && service != ""
+      && resource.join(":") != "" -> {
+      Dynamic.object(
+        [
+          ("partition", Text(part)),
+          ("service", Text(service)),
+          ("region", Text(region)),
+          ("accountId", Text(account)),
+          ("resourceId", Items(resource.flat_map(|piece| piece.split("/").map(|v| Text(v))))),
+        ],
+      )
+    }
+    _ -> Null
+  }
+}
+
+fn attribute(value: Dynamic, key: String) {
+  key.split("[") match {
+    [field] -> get(fields(value), field)
+    [field, index] -> {
+      xs = items(if field == "" { value } else { get(fields(value), field) })
+      n = index.split("]") match {
+        [digits, ""] where Text.matches(digits, Text.digit) -> Int.parse(digits) escape {
+          _ -> fail Unsupported
+        }
+        _ -> fail Unsupported
+      }
+      xs.drop(n).head().or(Null)
+    }
+    _       -> fail Unsupported
+  }
+}
+
+fn apply(name: String, args: List[Dynamic]) -> Dynamic fails Unsupported {
+  (name, args) match {
+    ("isSet", [Null])                             -> Bool(False)
+    ("isSet", [_])                                -> Bool(True)
+    ("not", [Bool(v)])                            -> Bool(!v)
+    ("booleanEquals", [Bool(a), Bool(b)])         -> Bool(a == b)
+    ("stringEquals", [Text(a), Text(b)])          -> Bool(a == b)
+    ("aws.partition", [Text(region)])             -> partition(region)
+    ("getAttr", [value, Text(key)])               -> attribute(value, key)
+    ("substring", [Text(s), a, b, Bool(reverse)]) -> substring(s, a, b, reverse)
+    ("uriEncode", [Text(s)])                      -> Text(Url.encode(s))
+    ("isValidHostLabel", [Text(s), Bool(subdomains)]) -> {
+      labels = s.to_ascii_lowercase().split(".")
+      Bool((subdomains || labels.length() == 1) && labels.all(Text.dns_label))
+    }
+    ("aws.parseArn", [Text(s)])                   -> parse_arn(s)
+    ("aws.isVirtualHostableS3Bucket", [Text(s), Bool(subdomains)]) -> {
+      labels = s.split(".")
+      Bool(
+        s.length() >= 3
+          && s.length() <= 63
+          && (subdomains || labels.length() == 1)
+          && labels.all(Text.dns_label)
+          && !(labels.length() == 4 && labels.all(|v| Text.matches(v, Text.digit))),
+      )
+    }
+    _                                             -> fail Unsupported
+  }
+}
+
+fn evaluate(expr: Dynamic, env: Map[String, Dynamic]) -> Dynamic fails Unsupported {
+  expr match {
+    Text(s)   -> Text(template(s, env))
+    Bool(_)   -> expr
+    Number(_) -> expr
+    Fields(obj) -> obj.get("ref") match {
+      Some(Text(key)) where obj.size() == 1 -> get(env, key)
+      None -> {
+        args = items(get(obj, "argv")).map(|arg| evaluate(arg, env))
+        apply(string(get(obj, "fn")), args)
+      }
+      _                                     -> fail Unsupported
+    }
+    _         -> fail Unsupported
+  }
+}
+
+fn conditions(xs: List[Dynamic], env: Map[String, Dynamic]) -> Option[Map[String, Dynamic]]
+  fails Unsupported {
+  xs match {
+    [] -> Some(env)
+    [expr, ..rest] -> {
+      obj = fields(expr)
+      if !obj.contains("fn") { fail Unsupported }
+      value = evaluate(expr, env)
+      value match {
+        Null        -> None
+        Bool(False) -> None
+        _ -> {
+          next = obj.get("assign") match {
+            None                                     -> env
+            Some(Text(key)) where !env.contains(key) -> env.insert(key, value)
+            _                                        -> fail Unsupported
+          }
+          conditions(rest, next)
+        }
+      }
+    }
+  }
+}
+
+fn select_endpoint(
+  rules: List[Dynamic],
+  env: Map[String, Dynamic],
+) -> Option[(Dynamic, Map[String, Dynamic])] fails Unsupported {
+  rules match {
+    [] -> None
+    [rule, ..rest] -> {
+      obj = fields(rule)
+      found = conditions(items(get(obj, "conditions")), env) match {
+        None -> None
+        Some(scope) -> string(get(obj, "type")) match {
+          "tree"     -> select_endpoint(items(get(obj, "rules")), scope)
+          "endpoint" -> Some((get(obj, "endpoint"), scope))
+          _          -> fail Unsupported
+        }
+      }
+      found match {
+        Some(_) -> found
+        None    -> select_endpoint(rest, env)
+      }
+    }
+  }
+}
+
+fn sigv4(schemes: List[Dynamic]) -> Map[String, Dynamic] fails Unsupported {
+  schemes match {
+    [Fields(scheme), ..rest] -> string(get(scheme, "name")) match {
+      "sigv4" where !scheme.contains("signingRegionSet") -> scheme
+      "sigv4a"                                           -> sigv4(rest)
+      _                                                  -> fail Unsupported
+    }
+    _ -> fail Unsupported
+  }
+}
+
+fn signin_host(host: String, region: String, part: String) {
+  part match {
+    "aws"       -> host == "#{region}.signin.aws.amazon.com" || host == "#{region}.oauth.signin.aws"
+    "aws-cn"    -> host == "#{region}.signin.amazonaws.cn"
+    "aws-us-gov" -> Text.one_of(
+      host,
+      [
+        "#{region}.signin.amazonaws-us-gov.com",
+        "#{region}.signin-fips.amazonaws-us-gov.com",
+        "signin-fips.amazonaws-us-gov.com",
+      ],
+    )
+    "aws-eusc"  -> host == "#{region}.signin.amazonaws-eusc.eu"
+    "aws-iso"   -> host == "#{region}.signin.c2shome.ic.gov"
+    "aws-iso-b" -> host == "#{region}.signin.sc2shome.sgov.gov"
+    "aws-iso-e" -> host == "#{region}.signin.csphome.adc-e.uk"
+    "aws-iso-f" -> host == "#{region}.signin.csphome.hci.ic.gov"
+    _           -> False
+  }
+}
+
+pub fn resolve(
+  rules: String,
+  signing_name: String,
+  region: String,
+  pairs: List[(String, String)],
+) -> (String, String, String) fails Unsupported {
+  part = Endpoint.partition(region)
+  root = fields(Json.parse(rules) escape { _ -> fail Unsupported })
+  if string(get(root, "version")) != "1.0" { fail Unsupported }
+  env = parameters(fields(get(root, "parameters")), region, pairs)
+  (endpoint, scope) = select_endpoint(items(get(root, "rules")), env).or_fail(Unsupported)
+  obj = fields(endpoint)
+  if !fields(obj.get("headers").or(Fields(Map.empty()))).is_empty() { fail Unsupported }
+  url = string(evaluate(get(obj, "url"), scope))
+  target = Url.parse(url) escape { _ -> fail Unsupported }
+  host = target.hostname
+  # 一部のモデルはパーティションにかかわらず api.aws を明示する。
+  regional = [part.dns, part.dual, "api.aws"].any(|suffix| host.ends_with(".#{suffix}"))
+  data_plane = host == "neptune-graph.#{region}.on.aws" || host.ends_with(".osm.#{region}.on.aws")
+  if (
+    !url.starts_with("https://")
+      || url.contains("?")
+      || (target.host != host && target.host != "#{host}:8443")
+      || !(regional || data_plane || signin_host(host, region, part.name))
+  ) {
+    fail Unsupported
+  }
+  props = fields(obj.get("properties").or(Fields(Map.empty())))
+  auth = props.get("authSchemes") match {
+    None        -> Map.empty()
+    Some(value) -> sigv4(items(value))
+  }
+  name = auth.get("signingName") match {
+    None -> signing_name
+    Some(value) -> {
+      resolved = template(string(value), scope)
+      if resolved == "" { fail Unsupported }
+      resolved
+    }
+  }
+  signing_region = template(string(auth.get("signingRegion").or(Text(region))), scope)
+  if (name != "" && !Text.dns_label(name.to_ascii_lowercase())) || !Text.dns_label(signing_region) {
+    fail Unsupported
+  }
+  # 匿名操作ではエンドポイントの署名設定で署名を有効にしない。
+  (url, if signing_name == "" { "" } else { name }, signing_region)
+}

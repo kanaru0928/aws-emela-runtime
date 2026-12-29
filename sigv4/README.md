@@ -2,7 +2,7 @@
 
 Emela 0.29.2 の JS ターゲットで AWS Signature Version 4 の署名ヘッダーを生成します。
 他の Pome には依存しません。
-[外部関数](src/crypto.mjs) は Node.js の `node:crypto` による SHA-256 と HMAC-SHA256 の計算に限定しています。
+[外部関数](src/crypto.mjs) は Node.js の `node:crypto` による MD5、SHA-256、HMAC-SHA256 の計算に限定しています。
 
 ## 使い方
 
@@ -34,6 +34,8 @@ fn signed_list(access: String, secret: String, token: Option[String], now: Insta
 
 `credentials` は不正なキーやトークンを `InvalidCredentials` として拒否します。
 `sign` は署名範囲と送信内容を検査し、失敗時は `SigningFailure` を返します。
+`sign_unsigned` は `sign` と同じ引数を取り、正規リクエストと `x-amz-content-sha256` ヘッダーに `UNSIGNED-PAYLOAD` を使います。
+`Content-MD5` が必須の操作では署名前に `checksum_headers(headers, body)` を呼び、返されたヘッダーを署名に渡します。
 成功時は返されたヘッダー全体と、署名時と同じメソッド、URL、本文を使って送信してください。
 署名済みヘッダーはログに出力しないでください。
 

@@ -45,6 +45,10 @@ fn signed_list(credentials: Credentials, now: Instant) {
 - `resolve` は Lambda、S3、DynamoDB、Secrets Manager、STS、EC2、CloudWatch のリージョン別エンドポイントを解決します。
   FIPS、デュアルスタック、一般用途の S3 バケットの仮想ホスト形式とパス形式に対応します。
   カスタム URL、グローバルエンドポイント、S3 Express、アクセスポイントなどの未対応設定は `EndpointFailure` です。
+- `resolve_rules(rules, signing_name, region, parameters)` は信頼できる AWS モデルの `smithy.rules#endpointRuleSet` を JSON 文字列で受け取り、接続先と署名名、署名リージョンを解決します。
+  真偽値は `"true"` / `"false"`、文字列配列は同じキーを入力順に繰り返して渡します。
+  Bearer 認証や匿名操作では `signing_name` に空文字を渡し、呼び出し側で SigV4 署名を省略します。
+  カスタム URL、追加ヘッダーが必要な接続先、SigV4a 専用の接続先など、未対応のルールに到達すると `EndpointFailure` になります。
 - `sign` には送信直前の時刻、エンコード済み URL、統合済みヘッダー、本文のバイト列を渡します。
   認証ヘッダーの競合、重複ヘッダー、接続先の不一致などは `SigningFailure` です。
   成功したら返されたヘッダー全体と同じメソッド、URL、本文で一度だけ送信します。

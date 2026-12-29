@@ -4,7 +4,9 @@ import Std.Map
 pub error Unsupported
 
 # aws-sdk-go-v2 f2a16bcdd62fa0e69a1c2a386c68e54150b63c9d の partitions.json。
-fn suffixes(region: String) -> (String, String) fails Unsupported {
+pub type Partition(name: String, dns: String, dual: String, global_region: String)
+
+pub fn partition(region: String) -> Partition fails Unsupported {
   if !Text.dns_label(region) { fail Unsupported }
   (prefix, area, number) = region.split("-") match {
     [p, a, n] -> {
@@ -18,16 +20,51 @@ fn suffixes(region: String) -> (String, String) fails Unsupported {
   }
   if !Text.matches(area, Text.lower) || !Text.matches(number, Text.digit) { fail Unsupported }
   prefix match {
-    "cn"      -> ("amazonaws.com.cn", "api.amazonwebservices.com.cn")
-    "eusc-de" -> ("amazonaws.eu", "api.amazonwebservices.eu")
-    "us-iso"  -> ("c2s.ic.gov", "api.aws.ic.gov")
-    "us-isob" -> ("sc2s.sgov.gov", "api.aws.scloud")
-    "eu-isoe" -> ("cloud.adc-e.uk", "api.cloud-aws.adc-e.uk")
-    "us-isof" -> ("csp.hci.ic.gov", "api.aws.hci.ic.gov")
-    "us-gov"  -> ("amazonaws.com", "api.aws")
+    "cn" -> Partition(
+      name: "aws-cn",
+      dns: "amazonaws.com.cn",
+      dual: "api.amazonwebservices.com.cn",
+      global_region: "cn-northwest-1",
+    )
+    "eusc-de" -> Partition(
+      name: "aws-eusc",
+      dns: "amazonaws.eu",
+      dual: "api.amazonwebservices.eu",
+      global_region: "eusc-de-east-1",
+    )
+    "us-iso" -> Partition(
+      name: "aws-iso",
+      dns: "c2s.ic.gov",
+      dual: "api.aws.ic.gov",
+      global_region: "us-iso-east-1",
+    )
+    "us-isob" -> Partition(
+      name: "aws-iso-b",
+      dns: "sc2s.sgov.gov",
+      dual: "api.aws.scloud",
+      global_region: "us-isob-east-1",
+    )
+    "eu-isoe" -> Partition(
+      name: "aws-iso-e",
+      dns: "cloud.adc-e.uk",
+      dual: "api.cloud-aws.adc-e.uk",
+      global_region: "eu-isoe-west-1",
+    )
+    "us-isof" -> Partition(
+      name: "aws-iso-f",
+      dns: "csp.hci.ic.gov",
+      dual: "api.aws.hci.ic.gov",
+      global_region: "us-isof-south-1",
+    )
+    "us-gov" -> Partition(
+      name: "aws-us-gov",
+      dns: "amazonaws.com",
+      dual: "api.aws",
+      global_region: "us-gov-west-1",
+    )
     _ -> {
       if prefix.contains("-") { fail Unsupported }
-      ("amazonaws.com", "api.aws")
+      Partition(name: "aws", dns: "amazonaws.com", dual: "api.aws", global_region: "us-east-1")
     }
   }
 }
@@ -82,7 +119,9 @@ fn bucket_url(host: String, bucket: String, force_path: Bool) -> String fails Un
 
 pub fn url(service: String, region: String, parameters: List[(String, String)]) -> String
   fails Unsupported {
-  (normal, dual_suffix) = suffixes(region)
+  part = partition(region)
+  normal = part.dns
+  dual_suffix = part.dual
   options = Map.from_list(parameters)
   if (
     Map.size(options) != parameters.length()

@@ -21,6 +21,23 @@ pub fn credentials(access: String, secret: String, token: Option[String]) -> Cre
   Credentials(access:, secret:, token:)
 }
 
+@external(js, "./crypto.mjs", "md5")
+fn md5(bytes: Bytes) -> Bytes uses {}
+
+pub fn checksum_headers(headers: List[(String, String)], body: Bytes) -> List[(String, String)]
+  fails SigningFailure {
+  existing = headers.filter(|(key, _)| key.to_ascii_lowercase() == "content-md5")
+  existing match {
+    [] -> {
+      digest = md5(body)
+      if digest.size() != 16 { fail SigningFailure }
+      headers.append([("content-md5", digest.to_base64())])
+    }
+    [_] -> headers
+    _   -> fail SigningFailure
+  }
+}
+
 @external(js, "./crypto.mjs", "sha256")
 fn sha256(bytes: Bytes) -> Bytes uses {}
 
@@ -88,13 +105,17 @@ fn canonical_target(base: String, url: String, s3: Bool) {
   (target.host, path, query_string(target.query))
 }
 
-fn header_map(headers: List[(String, String)], host: String, size: Int) {
+fn header_map(
+  headers: List[(String, String)],
+  host: String,
+  size: Int,
+  asset_hash: Option[String],
+) {
   reserved = [
     "authorization",
     "date",
     "x-amz-date",
     "x-amz-security-token",
-    "x-amz-content-sha256",
     "connection",
     "transfer-encoding",
     "expect",
@@ -115,6 +136,7 @@ fn header_map(headers: List[(String, String)], host: String, size: Int) {
     if (
       !value.code_points().all(|n| n == 9 || (n >= 32 && n <= 126))
         || Text.one_of(key, reserved)
+        || (key == "x-amz-content-sha256" && asset_hash != Some(value))
         || Map.contains(fields, key)
         || (key == "host" && value != host)
         || (key == "content-length" && value != Int.to_string(size))
@@ -138,7 +160,21 @@ pub fn sign(
   headers: List[(String, String)],
   body: Bytes,
 ) -> List[(String, String)] fails SigningFailure {
-  signed_headers(credentials, scope, now, method, url, headers, body) escape {
+  signed_headers(credentials, scope, now, method, url, headers, body, False) escape {
+    Invalid -> fail SigningFailure
+  }
+}
+
+pub fn sign_unsigned(
+  credentials: Credentials,
+  scope: Scope,
+  now: Instant,
+  method: String,
+  url: String,
+  headers: List[(String, String)],
+  body: Bytes,
+) -> List[(String, String)] fails SigningFailure {
+  signed_headers(credentials, scope, now, method, url, headers, body, True) escape {
     Invalid -> fail SigningFailure
   }
 }
@@ -151,11 +187,12 @@ fn signed_headers(
   url: String,
   headers: List[(String, String)],
   body: Bytes,
+  unsigned: Bool,
 ) -> List[(String, String)] fails Invalid {
   Scope(base:, region:, service:) = scope
   Credentials(access:, secret:, token:) = credentials
   if (
-    !Text.dns_label(service)
+    !Text.dns_label(service.to_ascii_lowercase())
       || !Text.dns_label(region)
       || !Text.one_of(method, ["GET", "HEAD", "PUT", "POST", "PATCH", "DELETE", "OPTIONS"])
       || ((method == "GET" || method == "HEAD") && !body.is_empty())
@@ -169,9 +206,14 @@ fn signed_headers(
   day = timestamp.chars().take(10).join("").split("-").join("")
   time = timestamp.chars().drop(11).take(8).join("").split(":").join("")
   date = "#{day}T#{time}Z"
-  digest = hash(body)
-  fields = header_map(headers, host, body.size()).insert("host", host).insert("x-amz-date", date)
-  fields = if s3 { fields.insert("x-amz-content-sha256", digest) } else { fields }
+  digest = if unsigned { "UNSIGNED-PAYLOAD" } else { hash(body) }
+  # CodeArtifact の PublishPackageVersion は本文の SHA-256 を入力として要求する。
+  asset_hash = if service == "codeartifact" && !unsigned { Some(digest) } else { None }
+  fields = header_map(headers, host, body.size(), asset_hash).insert("host", host).insert(
+    "x-amz-date",
+    date,
+  )
+  fields = if s3 || unsigned { fields.insert("x-amz-content-sha256", digest) } else { fields }
   fields = token match {
     None        -> fields
     Some(value) -> fields.insert("x-amz-security-token", value)

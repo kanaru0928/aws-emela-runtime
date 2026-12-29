@@ -1,0 +1,62 @@
+import Lib.{Resolved, SigningFailure}
+import Std.Bytes
+import Std.Instant
+
+@test
+fn unsigned_request_validation() {
+  now = Instant.parse("2026-01-01T00:00:00Z")
+  creds = Lib.credentials("KEY", "secret", None, None)
+  expired = Lib.credentials("KEY", "secret", None, Some(now))
+  base = "https://example.org"
+  ep = Resolved(url: base, headers: [], region: "us-east-1", signing_name: "ebs")
+  url = "#{base}/block"
+  body = Bytes.hex("00ff80")
+  headers = Lib.sign_unsigned(creds, ep, now, "PUT", url, [("Content-Length", "3")], body)
+  assert headers.any(|(k, v)| k == "x-amz-content-sha256" && v == "UNSIGNED-PAYLOAD")
+  [
+    (expired, "PUT", url, []),
+    (creds, "GET", url, []),
+    (creds, "HEAD", url, []),
+    (creds, "PUT", "https://other.example.org/block", []),
+    (creds, "PUT", "#{base}/%2e%2e/block", []),
+    (creds, "PUT", url, [("Content-Length", "0")]),
+    (creds, "PUT", url, [("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")]),
+    (creds, "PUT", url, [("Authorization", "old")]),
+  ].each(|(keys, method, target, fields)| {
+    assert (Lib.sign_unsigned(keys, ep, now, method, target, fields, body) escape {
+      SigningFailure -> []
+    })
+      == []
+  })
+}
+
+@test
+fn checksum_before_signing() {
+  body = Bytes.hex("00ff80")
+  initial = [("Content-Type", "application/octet-stream")]
+  headers = Lib.checksum_headers(initial, body)
+  assert headers == initial.append([("content-md5", "T9ZMuAw/huHp0PVZr4s3Dw==")])
+  assert Lib.checksum_headers([], Bytes.empty()) == [("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg==")]
+  now = Instant.parse("2026-01-01T00:00:00Z")
+  creds = Lib.credentials("KEY", "secret", None, None)
+  base = "https://example.org"
+  ep = Resolved(url: base, headers: [], region: "us-east-1", signing_name: "s3")
+  signed = Lib.sign(creds, ep, now, "POST", "#{base}/?delete", headers, body)
+  unsigned = Lib.sign_unsigned(creds, ep, now, "PUT", "#{base}/object", headers, body)
+  assert unsigned.any(
+    |(k, v)| k == "authorization"
+      && v.contains("SignedHeaders=content-md5;content-type;host;x-amz-content-sha256;"),
+  )
+  assert signed.any(
+    |(k, v)| k == "authorization" && v.contains("SignedHeaders=content-md5;content-type;host;"),
+  )
+}
+
+@test
+fn existing_checksum_header() {
+  body = Bytes.encode_utf8("abc")
+  headers = [("Content-MD5", "kAFQmDzST7DWlj99KOF/cg==")]
+  assert Lib.checksum_headers(headers, body) == headers
+  duplicate = headers.append([("content-md5", "kAFQmDzST7DWlj99KOF/cg==")])
+  assert (Lib.checksum_headers(duplicate, body) escape { SigningFailure -> [] }) == []
+}

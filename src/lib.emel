@@ -1,4 +1,5 @@
 import Internal.Endpoint
+import Internal.Rules
 import Internal.Sources
 import SigV4
 import SmithyEmelaRuntime.Auth.{Provider, ConfigError}
@@ -37,6 +38,18 @@ pub fn default_provider() -> Provider[Credentials] {
   })
 }
 
+pub fn resolve_rules(
+  rules: String,
+  signing_name: String,
+  region: String,
+  parameters: List[(String, String)],
+) -> Resolved fails EndpointFailure {
+  (url, name, scope_region) = Rules.resolve(rules, signing_name, region, parameters) escape {
+    _ -> fail EndpointFailure
+  }
+  Resolved(url:, headers: [], region: scope_region, signing_name: name)
+}
+
 pub fn resolve(service_id: String, region: String, parameters: List[(String, String)]) -> Resolved
   fails EndpointFailure {
   name = service_id match {
@@ -70,4 +83,28 @@ pub fn sign(
   SigV4.sign(credentials.keys, scope, now, method, url, headers, body) escape {
     _ -> fail SigningFailure
   }
+}
+
+pub fn sign_unsigned(
+  credentials: Credentials,
+  endpoint: Resolved,
+  now: Instant,
+  method: String,
+  url: String,
+  headers: List[(String, String)],
+  body: Bytes,
+) -> List[(String, String)] fails SigningFailure {
+  credentials.expires match {
+    Some(end) -> if now >= end { fail SigningFailure }
+    None      -> ()
+  }
+  scope = SigV4.Scope(base: endpoint.url, region: endpoint.region, service: endpoint.signing_name)
+  SigV4.sign_unsigned(credentials.keys, scope, now, method, url, headers, body) escape {
+    _ -> fail SigningFailure
+  }
+}
+
+pub fn checksum_headers(headers: List[(String, String)], body: Bytes) -> List[(String, String)]
+  fails SigningFailure {
+  SigV4.checksum_headers(headers, body) escape { _ -> fail SigningFailure }
 }
