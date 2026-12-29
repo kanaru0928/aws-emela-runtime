@@ -1,4 +1,5 @@
 import Internal.Endpoint
+import Internal.Rules
 import Internal.Sources
 import SigV4
 import SmithyEmelaRuntime.Auth.{Provider, ConfigError}
@@ -35,6 +36,18 @@ pub fn default_provider() -> Provider[Credentials] {
     (access, secret, token, expires) = Sources.load()
     credentials(access, secret, token, expires)
   })
+}
+
+pub fn resolve_rules(
+  rules: String,
+  signing_name: String,
+  region: String,
+  parameters: List[(String, String)],
+) -> Resolved fails EndpointFailure {
+  (url, name, scope_region) = Rules.resolve(rules, signing_name, region, parameters) escape {
+    _ -> fail EndpointFailure
+  }
+  Resolved(url:, headers: [], region: scope_region, signing_name: name)
 }
 
 pub fn resolve(service_id: String, region: String, parameters: List[(String, String)]) -> Resolved
