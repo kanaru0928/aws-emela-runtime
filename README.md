@@ -11,6 +11,8 @@ Emela 0.29.2 の JS ターゲットと Node.js 26.13.1 で検証しています�
 [利用例の Pome.toml](examples/consumer/Pome.toml) にローカル参照と外部関数の許可設定があります。
 `[replace]` は未公開のパッケージをこの作業ツリーから読み込むための設定です。
 メタデータ通信には `http-client-emela` の `Client.Node.SystemHttp` を使うため、利用側では `sigv4` と `http-client-emela` の外部関数を許可します。
+公開タグを使う場合は、ルートの Pome に `sigv4/` のファイルも含まれるため、`aws-emela-runtime` も許可します。
+`emela pome add --allow-external github.com/kanaru0928/aws-emela-runtime` を実行すると、必要な許可をまとめて追加できます。
 依存先の `[replace]` は引き継がれないので、ローカル開発時には利用側でも `aws-emela-runtime` と `aws-emela-runtime/sigv4` のパスを指定してください。
 
 ```emela
@@ -85,6 +87,6 @@ node scripts/check-models.mjs /path/to/aws-sdk-go-v2/codegen/sdk-codegen/aws-mod
 
 ## 配布
 
-ルートのタグは `v0.1.0`、署名用 Pome のタグは `sigv4/v0.1.0` の形式です。
+ルートのタグは `v0.2.0`、署名用 Pome のタグは `sigv4/v0.2.0` の形式です。
 各タグのバージョンは対応する `Pome.toml` の `version` に合わせます。
 ルートを公開する前に、依存する `sigv4` のタグが取得可能であることを確認します。
