@@ -1,0 +1,8 @@
+import AwsRuntime
+import SmithyEmelaRuntime.Auth
+
+error ConfigurationFailed derive Show
+
+fn main() {
+  _ = Auth.resolve(AwsRuntime.default_provider()) escape { _ -> fail ConfigurationFailed }
+}
