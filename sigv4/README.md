@@ -10,7 +10,7 @@ Emela 0.29.2 の JS ターゲットで AWS Signature Version 4 の署名ヘッ�
 
 ```toml
 [dependencies]
-"github.com/kanaru0928/aws-emela-runtime/sigv4" = "v0.1.0"
+"github.com/kanaru0928/aws-emela-runtime/sigv4" = "v0.2.0"
 
 [replace]
 "github.com/kanaru0928/aws-emela-runtime/sigv4" = { path = "../../sigv4" }
