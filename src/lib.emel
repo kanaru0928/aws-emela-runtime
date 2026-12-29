@@ -1,0 +1,73 @@
+import Internal.Endpoint
+import Internal.Sources
+import SigV4
+import SmithyEmelaRuntime.Auth.{Provider, ConfigError}
+import Std.Bytes.{Bytes}
+import Std.Instant.{Instant}
+
+pub opaque type Credentials(keys: SigV4.Credentials, expires: Option[Instant])
+
+pub error EndpointFailure
+pub error SigningFailure
+pub type Resolved(
+  url: String,
+  headers: List[(String, String)],
+  region: String,
+  signing_name: String,
+)
+
+pub fn credentials(
+  access_key: String,
+  secret_key: String,
+  token: Option[String],
+  expires: Option[Instant],
+) -> Credentials fails ConfigError {
+  keys = SigV4.credentials(access_key, secret_key, token) escape { _ -> fail ConfigError }
+  Credentials(keys:, expires:)
+}
+
+pub fn expires_at(value: Credentials) -> Option[Instant] {
+  value.expires
+}
+
+pub fn default_provider() -> Provider[Credentials] {
+  Provider(load: || {
+    (access, secret, token, expires) = Sources.load()
+    credentials(access, secret, token, expires)
+  })
+}
+
+pub fn resolve(service_id: String, region: String, parameters: List[(String, String)]) -> Resolved
+  fails EndpointFailure {
+  name = service_id match {
+    "com.amazonaws.lambda#AWSGirApiService"                  -> "lambda"
+    "com.amazonaws.s3#AmazonS3"                              -> "s3"
+    "com.amazonaws.dynamodb#DynamoDB_20120810"               -> "dynamodb"
+    "com.amazonaws.secretsmanager#secretsmanager"            -> "secretsmanager"
+    "com.amazonaws.sts#AWSSecurityTokenServiceV20110615"     -> "sts"
+    "com.amazonaws.ec2#AmazonEC2"                            -> "ec2"
+    "com.amazonaws.cloudwatch#GraniteServiceVersion20100801" -> "monitoring"
+    _                                                        -> fail EndpointFailure
+  }
+  url = Endpoint.url(name, region, parameters) escape { _ -> fail EndpointFailure }
+  Resolved(url:, headers: [], region:, signing_name: name)
+}
+
+pub fn sign(
+  credentials: Credentials,
+  endpoint: Resolved,
+  now: Instant,
+  method: String,
+  url: String,
+  headers: List[(String, String)],
+  body: Bytes,
+) -> List[(String, String)] fails SigningFailure {
+  credentials.expires match {
+    Some(end) -> if now >= end { fail SigningFailure }
+    None      -> ()
+  }
+  scope = SigV4.Scope(base: endpoint.url, region: endpoint.region, service: endpoint.signing_name)
+  SigV4.sign(credentials.keys, scope, now, method, url, headers, body) escape {
+    _ -> fail SigningFailure
+  }
+}

@@ -1,0 +1,111 @@
+import SigV4.Text
+import Std.Map
+
+pub error Unsupported
+
+# aws-sdk-go-v2 f2a16bcdd62fa0e69a1c2a386c68e54150b63c9d の partitions.json。
+fn suffixes(region: String) -> (String, String) fails Unsupported {
+  if !Text.dns_label(region) { fail Unsupported }
+  (prefix, area, number) = region.split("-") match {
+    [p, a, n] -> {
+      if !Text.one_of(p, ["us", "eu", "ap", "sa", "ca", "me", "af", "il", "mx", "cn"]) {
+        fail Unsupported
+      }
+      (p, a, n)
+    }
+    [p, sub, a, n] -> ("#{p}-#{sub}", a, n)
+    _              -> fail Unsupported
+  }
+  if !Text.matches(area, Text.lower) || !Text.matches(number, Text.digit) { fail Unsupported }
+  prefix match {
+    "cn"      -> ("amazonaws.com.cn", "api.amazonwebservices.com.cn")
+    "eusc-de" -> ("amazonaws.eu", "api.amazonwebservices.eu")
+    "us-iso"  -> ("c2s.ic.gov", "api.aws.ic.gov")
+    "us-isob" -> ("sc2s.sgov.gov", "api.aws.scloud")
+    "eu-isoe" -> ("cloud.adc-e.uk", "api.cloud-aws.adc-e.uk")
+    "us-isof" -> ("csp.hci.ic.gov", "api.aws.hci.ic.gov")
+    "us-gov"  -> ("amazonaws.com", "api.aws")
+    _ -> {
+      if prefix.contains("-") { fail Unsupported }
+      ("amazonaws.com", "api.aws")
+    }
+  }
+}
+
+fn supported(service: String, region: String, key: String, value: String) {
+  s3 = service == "s3"
+  flag = value == "true" || value == "false"
+  key match {
+    "Region" -> value == region
+    "UseDualStack" -> flag
+    "UseFIPS" -> flag
+    "Bucket" -> s3
+    "Prefix" -> s3
+    "ForcePathStyle" -> s3 && flag
+    "UseGlobalEndpoint" -> (s3 || service == "sts") && value == "false"
+    "IsSearchOperation" -> service == "dynamodb" && value == "false"
+    _ -> s3
+      && value == "false"
+      && Text.one_of(
+        key,
+        [
+          "Accelerate",
+          "UseObjectLambdaEndpoint",
+          "UseArnRegion",
+          "DisableAccessPoints",
+          "DisableMultiRegionAccessPoints",
+          "UseS3ExpressControlEndpoint",
+          "DisableS3ExpressSessionAuth",
+        ],
+      )
+  }
+}
+
+fn bucket_url(host: String, bucket: String, force_path: Bool) -> String fails Unsupported {
+  labels = bucket.split(".")
+  special = ["--xa-s3", "--op-s3", "--x-s3", "--ol-s3", "--table-s3", "-s3alias", ".mrap"]
+  if (
+    bucket.length() < 3
+      || bucket.length() > 63
+      || !labels.all(Text.dns_label)
+      || (labels.length() == 4 && labels.all(|s| Text.matches(s, Text.digit)))
+      || special.any(|suffix| bucket.ends_with(suffix))
+  ) {
+    fail Unsupported
+  }
+  if force_path || bucket.contains(".") {
+    "https://#{host}/#{bucket}"
+  } else {
+    "https://#{bucket}.#{host}"
+  }
+}
+
+pub fn url(service: String, region: String, parameters: List[(String, String)]) -> String
+  fails Unsupported {
+  (normal, dual_suffix) = suffixes(region)
+  options = Map.from_list(parameters)
+  if (
+    Map.size(options) != parameters.length()
+      || !parameters.all(|(key, value)| supported(service, region, key, value))
+  ) {
+    fail Unsupported
+  }
+
+  s3 = service == "s3"
+  dual = options.get("UseDualStack") == Some("true")
+  fips = options.get("UseFIPS") == Some("true")
+  gov = region.starts_with("us-gov-")
+  china = region.starts_with("cn-")
+  if s3 && china && fips { fail Unsupported }
+  implicit = gov
+    && (service == "monitoring" || (!dual && Text.one_of(service, ["ec2", "sts", "dynamodb"])))
+  variant = if fips && !implicit { "-fips" } else { "" }
+  label = if s3 && dual { ".dualstack" } else { "" }
+  shared = service == "secretsmanager" && (normal == "amazonaws.com" || (china && !fips))
+  suffix = if dual && !s3 && !shared { dual_suffix } else { normal }
+  host = "#{service}#{variant}#{label}.#{region}.#{suffix}"
+  options.get("Bucket") match {
+    None         -> "https://#{host}"
+    Some(bucket) -> bucket_url(host, bucket, options.get("ForcePathStyle") == Some("true"))
+  }
+}

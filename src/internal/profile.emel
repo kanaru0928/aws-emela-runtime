@@ -1,0 +1,83 @@
+import SmithyEmelaRuntime.Auth.{ConfigError}
+import Std.Env.{Env}
+import Std.FileSystem.{FileSystem, FileNotFound}
+import Std.Map.{Map}
+import Std.Path
+
+type Section(active: Bool, found: Bool, values: Map[String, String])
+
+fn parse(text: String, section: String) {
+  initial = Section(active: False, found: False, values: Map.empty())
+  text.split("\n").fold(initial, |state, raw| {
+    line = raw.trim()
+    if line == "" || line.starts_with(";") || line.starts_with("#") {
+      state
+    } else if line.starts_with("[") {
+      if !line.ends_with("]") { fail ConfigError }
+      active = line.chars().tail().take(line.length() - 2).join("").trim() == section
+      Section(active:, found: state.found || active, ..state)
+    } else if state.active {
+      parts = line.split("=")
+      key = parts.head().or("").trim().to_ascii_lowercase()
+      unsupported = [
+        "role_",
+        "sso_",
+        "credential_",
+        "source_profile",
+        "web_identity_",
+        "aws_security_token",
+        "login_session",
+      ]
+      if (
+        parts.length() < 2
+          || key == ""
+          || state.values.contains(key)
+          || unsupported.any(|prefix| key.starts_with(prefix))
+      ) {
+        fail ConfigError
+      }
+      value = parts.tail().join("=").trim()
+      Section(values: state.values.insert(key, value), ..state)
+    } else {
+      state
+    }
+  })
+}
+
+fn read(path: Option[String], default_name: String, section: String) {
+  env <- Env
+  fs <- FileSystem
+  home = env.get("HOME").or(env.get("USERPROFILE").or(""))
+  text = if path == None && home == "" {
+    ""
+  } else {
+    file = path.or(Path.join(home, ".aws/#{default_name}"))
+    if file == "" { fail ConfigError }
+    fs.read_text(file) escape {
+      FileNotFound(path: _) -> if path == None { "" } else { fail ConfigError }
+      _                     -> fail ConfigError
+    }
+  }
+  parse(text, section)
+}
+
+pub fn load() {
+  env <- Env
+  profile = env.get("AWS_PROFILE")
+  name = profile.or("default")
+  if name == "" { fail ConfigError }
+  config_path = env.get("AWS_CONFIG_FILE")
+  keys_path = env.get("AWS_SHARED_CREDENTIALS_FILE")
+  section = if name == "default" { name } else { "profile #{name}" }
+  config = read(config_path, "config", section)
+  keys = read(keys_path, "credentials", name)
+  if config.found || keys.found {
+    values = Map.union(keys.values, config.values)
+    access = values.get("aws_access_key_id").or_fail(ConfigError)
+    secret = values.get("aws_secret_access_key").or_fail(ConfigError)
+    Some((access, secret, values.get("aws_session_token")))
+  } else {
+    if profile != None || config_path != None || keys_path != None { fail ConfigError }
+    None
+  }
+}
