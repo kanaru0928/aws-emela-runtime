@@ -131,3 +131,51 @@ fn invalid_authority_and_headers() {
   headers = Lib.sign(creds, ep, now, "GET", "#{ep.base}/", [], Bytes.empty())
   assert headers.any(|(k, v)| k == "host" && v == "[::1]:8443")
 }
+
+@test
+fn unsigned_payload_signatures() {
+  now = Instant.parse("2026-01-01T00:00:00Z")
+  creds = Lib.credentials("KEY", "secret", Some("session"))
+  base = "https://example.org"
+  [
+    (
+      "ebs",
+      "/snapshots/a%2Fb/blocks/0",
+      "a9e6c2a7c51b7e96b1572b930c0add6f1bc3ab812af4765030f571f240579dd1",
+    ),
+    ("s3", "/a//b%2Fc", "0adaa03c86be71c5210c3239be8dd1b776d523e561c3bff0807799c603f2449e"),
+  ].each(|(service, path, signature)| {
+    ep = Scope(base:, region: "us-east-1", service:)
+    url = "#{base}#{path}?x=2&x=1&flag"
+    headers = Lib.sign_unsigned(creds, ep, now, "PUT", url, [], Bytes.hex("ff00"))
+    assert headers.any(|(k, v)| k == "x-amz-content-sha256" && v == "UNSIGNED-PAYLOAD")
+    assert headers.any(|(k, v)| k == "authorization" && v.ends_with("Signature=#{signature}"))
+    assert headers == Lib.sign_unsigned(creds, ep, now, "PUT", url, [], Bytes.empty())
+    assert headers != Lib.sign(creds, ep, now, "PUT", url, [], Bytes.hex("ff00"))
+  })
+}
+
+@test
+fn modeled_signing_name_and_payload_header() {
+  now = Instant.parse("2026-01-01T00:00:00Z")
+  creds = Lib.credentials("KEY", "secret", None)
+  base = "https://example.org"
+  ep = Scope(base:, region: "us-east-1", service: "IoTSecuredTunneling")
+  url = "#{base}/"
+  body = Bytes.encode_utf8("abc")
+  headers = Lib.sign(creds, ep, now, "POST", url, [], body)
+  assert headers.any(
+    |(k, v)| k == "authorization" && v.contains("/IoTSecuredTunneling/aws4_request"),
+  )
+  asset = Scope(service: "codeartifact", ..ep)
+  hash = [
+    ("X-Amz-Content-Sha256", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+  ]
+  signed = Lib.sign(creds, asset, now, "PUT", url, hash, body)
+  assert signed.any(|(k, v)| k == "authorization" && v.contains(";x-amz-content-sha256;"))
+  assert (Lib.sign(creds, asset, now, "PUT", url, hash, Bytes.empty()) escape {
+    SigningFailure -> []
+  })
+    == []
+  assert (Lib.sign(creds, ep, now, "PUT", url, hash, body) escape { SigningFailure -> [] }) == []
+}
