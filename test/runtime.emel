@@ -1,0 +1,69 @@
+import Lib.{Resolved, SigningFailure, EndpointFailure}
+import SmithyEmelaRuntime.Auth.{ConfigError}
+import Std.Bytes
+import Std.Instant
+
+@test
+fn aws_get_vanilla() {
+  creds = Lib.credentials("AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", None, None)
+  base = "https://example.amazonaws.com"
+  endpoint = Resolved(url: base, headers: [], region: "us-east-1", signing_name: "service")
+  now = Instant.parse("2015-08-30T12:36:00Z")
+  result = Lib.sign(creds, endpoint, now, "GET", "#{base}/", [], Bytes.empty())
+  assert result
+    == [
+      ("host", "example.amazonaws.com"),
+      ("x-amz-date", "20150830T123600Z"),
+      (
+        "authorization",
+        "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31",
+      ),
+    ]
+}
+
+@test
+fn reject_invalid_inputs() {
+  assert ({
+    _ = Lib.credentials("", "secret", None, None)
+    False
+  } escape { ConfigError -> True })
+  assert ({
+    _ = Lib.resolve("com.amazonaws.s3#AmazonS3", "us-east-1", [("Accelerate", "true")])
+    False
+  } escape { EndpointFailure -> True })
+  creds = Lib.credentials("KEY", "secret", None, None)
+  ep = Lib.resolve("com.amazonaws.s3#AmazonS3", "us-east-1", [("Bucket", "a.b")])
+  assert ep.url == "https://s3.us-east-1.amazonaws.com/a.b"
+  now = Instant.parse("2026-01-01T00:00:00Z")
+  assert ({
+    _ = Lib.sign(creds, ep, now, "GET", "#{ep.url}/", [("Authorization", "old")], Bytes.empty())
+    False
+  } escape { SigningFailure -> True })
+}
+
+@test
+fn regional_services() {
+  now = Instant.parse("2026-01-01T00:00:00Z")
+  creds = Lib.credentials("KEY", "secret", None, None)
+  cases = [
+    ("com.amazonaws.lambda#AWSGirApiService", "lambda"),
+    ("com.amazonaws.s3#AmazonS3", "s3"),
+    ("com.amazonaws.dynamodb#DynamoDB_20120810", "dynamodb"),
+    ("com.amazonaws.secretsmanager#secretsmanager", "secretsmanager"),
+    ("com.amazonaws.sts#AWSSecurityTokenServiceV20110615", "sts"),
+    ("com.amazonaws.ec2#AmazonEC2", "ec2"),
+    ("com.amazonaws.cloudwatch#GraniteServiceVersion20100801", "monitoring"),
+  ]
+  _ = cases.map(|(id, name)| {
+    ep = Lib.resolve(id, "ap-northeast-1", [])
+    assert ep.url == "https://#{name}.ap-northeast-1.amazonaws.com"
+    assert ep.signing_name == name
+    headers = Lib.sign(creds, ep, now, "GET", "#{ep.url}/", [], Bytes.empty())
+    assert headers.any(|(k, _)| k == "authorization")
+  })
+}
+
+@test
+fn provider_construction_is_lazy() {
+  _ = Lib.default_provider()
+}

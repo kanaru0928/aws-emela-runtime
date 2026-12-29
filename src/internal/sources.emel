@@ -1,0 +1,170 @@
+import Internal.Profile
+import SigV4.Text
+import SigV4.Url
+import Client.{Http, Request}
+import Client.Node.{SystemHttp}
+import SmithyEmelaRuntime.Auth.{ConfigError}
+import Std.Bytes
+import Std.Clock.{Clock, SystemClock}
+import Std.Dynamic.{Dynamic, Fields, Text}
+import Std.Env.{Env, SystemEnv}
+import Std.FileSystem.{FileSystem, SystemFileSystem}
+import Std.Http.Request.{Method, Get, Put}
+import Std.Instant
+import Std.Json
+import Std.Map.{Map}
+import Std.Task
+
+fn request(method: Method, url: String, headers: List[(String, String)]) {
+  http <- Http
+  req = Request(method:, url:, headers:, body: Bytes.empty())
+  result = Task.timeout(2000, || http.send(req)) escape { _ -> fail ConfigError }
+  response = result.or_fail(ConfigError)
+  if response.status != 200 { fail ConfigError }
+  Bytes.decode_utf8(response.body).or_fail(ConfigError)
+}
+
+fn field(fields: Map[String, Dynamic], name: String) {
+  Map.get(fields, name) match {
+    Some(Text(value)) -> value
+    _                 -> fail ConfigError
+  }
+}
+
+fn temporary(body: String) {
+  clock <- Clock
+  doc = Json.parse(body) escape { _ -> fail ConfigError }
+  fields = doc match {
+    Fields(values) -> values
+    _              -> fail ConfigError
+  }
+  if fields.contains("Code") && field(fields, "Code") != "Success" { fail ConfigError }
+  time = field(fields, "Expiration")
+  expires = Instant.parse(time) escape { _ -> fail ConfigError }
+  if (
+    !time.ends_with("Z")
+      || time.length() < 20
+      || time.length() > 24
+      || time.chars().take(19) != expires.to_string().chars().take(19)
+      || clock.now() >= expires
+  ) {
+    fail ConfigError
+  }
+  (
+    field(fields, "AccessKeyId"),
+    field(fields, "SecretAccessKey"),
+    Some(field(fields, "Token")),
+    Some(expires),
+  )
+}
+
+fn container_url(relative: Option[String], full: Option[String]) {
+  url = relative match {
+    Some(path) -> {
+      if !path.starts_with("/") || path.starts_with("//") { fail ConfigError }
+      "http://169.254.170.2#{path}"
+    }
+    None -> full.or_fail(ConfigError)
+  }
+  target = Url.parse(url) escape { _ -> fail ConfigError }
+  local = ["localhost", "[::1]", "169.254.170.2", "169.254.170.23", "[fd00:ec2::23]"]
+  loopback = target.hostname.split(".") match {
+    ["127", a, b, c] -> [a, b, c].all(|s| Text.matches(s, Text.digit))
+    _                -> False
+  }
+  if !url.starts_with("https://") && !loopback && !Text.one_of(target.hostname, local) {
+    fail ConfigError
+  }
+  url
+}
+
+fn container_headers(file: Option[String], auth: Option[String]) {
+  fs <- FileSystem
+  token = file match {
+    None     -> auth
+    Some("") -> fail ConfigError
+    Some(path) -> {
+      raw = fs.read_text(path) escape { _ -> fail ConfigError }
+      trim = if raw.ends_with("\r\n") { 2 } else if raw.ends_with("\n") { 1 } else { 0 }
+      Some(raw.chars().take(raw.length() - trim).join(""))
+    }
+  }
+  token match {
+    None -> []
+    Some(value) -> {
+      if value.trim() != value || !Text.matches(value, |n| n >= 32 && n <= 126) { fail ConfigError }
+      [("authorization", value)]
+    }
+  }
+}
+
+fn instance() {
+  env <- Env
+  if (
+    env.get("AWS_EC2_METADATA_DISABLED").or("false").to_ascii_lowercase() != "false"
+      || env.get("AWS_EC2_METADATA_SERVICE_ENDPOINT") != None
+  ) {
+    fail ConfigError
+  }
+  host = env.get("AWS_EC2_METADATA_SERVICE_ENDPOINT_MODE").or("IPv4").to_ascii_lowercase() match {
+    "ipv4" -> "169.254.169.254"
+    "ipv6" -> "[fd00:ec2::254]"
+    _      -> fail ConfigError
+  }
+  base = "http://#{host}/latest/"
+  token = request(Put, "#{base}api/token", [("x-aws-ec2-metadata-token-ttl-seconds", "60")])
+  if !Text.printable(token) { fail ConfigError }
+  headers = [("x-aws-ec2-metadata-token", token)]
+  roles = "#{base}meta-data/iam/security-credentials/"
+  role = request(Get, roles, headers).trim()
+  if (
+    role == "."
+      || role == ".."
+      || role.length() > 64
+      || !Text.matches(role, |n| {
+        Text.alnum(n) || "_+=,.@-".contains(String.from_code_point(n).or(""))
+      })
+  ) {
+    fail ConfigError
+  }
+  temporary(request(Get, "#{roles}#{role}", headers))
+}
+
+fn metadata() {
+  env <- Env
+  relative = env.get("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
+  full = env.get("AWS_CONTAINER_CREDENTIALS_FULL_URI")
+  file = env.get("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE")
+  auth = env.get("AWS_CONTAINER_AUTHORIZATION_TOKEN")
+  if relative != None || full != None {
+    url = container_url(relative, full)
+    temporary(request(Get, url, container_headers(file, auth)))
+  } else {
+    if file != None || auth != None { fail ConfigError }
+    instance()
+  }
+}
+
+pub fn discover() {
+  env <- Env
+  access = env.get("AWS_ACCESS_KEY_ID")
+  secret = env.get("AWS_SECRET_ACCESS_KEY")
+  token = env.get("AWS_SESSION_TOKEN")
+  if access != None || secret != None || token != None {
+    (access.or_fail(ConfigError), secret.or_fail(ConfigError), token, None)
+  } else {
+    if env.get("AWS_WEB_IDENTITY_TOKEN_FILE") != None || env.get("AWS_ROLE_ARN") != None {
+      fail ConfigError
+    }
+    Profile.load() match {
+      Some((id, key, session)) -> (id, key, session, None)
+      None                     -> metadata()
+    }
+  }
+}
+
+pub fn load() {
+  with SystemEnv, SystemFileSystem, SystemClock, SystemHttp(max_request: 0, max_response: 65536) {
+    discover()
+  }
+}

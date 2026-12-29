@@ -1,0 +1,40 @@
+import AwsRuntime.{EndpointFailure}
+import Std.Env.{Env, SystemEnv}
+import Std.FileSystem.{FileSystem, SystemFileSystem}
+import Std.Json
+import Std.Map.{Map}
+
+error InvalidFixture derive Show
+
+fn rows(text: String) -> List[Map[String, String]] fails InvalidFixture {
+  Json.decode(text) escape { _ -> fail InvalidFixture }
+}
+
+fn main() {
+  with SystemEnv, SystemFileSystem {
+    env <- Env
+    fs <- FileSystem
+    path = env.get("MODEL_CASES").or_fail(InvalidFixture)
+    lines = fs.read_text(path).trim().split("\n")
+    lines.each(|line| {
+      parts = line.split("\t")
+      parts match {
+        [service, name, count, cases] -> {
+          matched = rows(cases).filter(|params| {
+            region = params.get("Region").or_fail(InvalidFixture)
+            expected = params.get("expected").or_fail(InvalidFixture)
+            parameters = params.remove("expected").to_list()
+            {
+              endpoint = AwsRuntime.resolve(service, region, parameters)
+              assert endpoint.url == expected
+              assert endpoint.signing_name == name
+              True
+            } escape { EndpointFailure -> False }
+          })
+          assert Int.to_string(matched.length()) == count
+        }
+        _ -> fail InvalidFixture
+      }
+    })
+  }
+}

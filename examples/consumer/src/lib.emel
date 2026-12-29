@@ -1,0 +1,14 @@
+import AwsRuntime.{Credentials}
+import Client.{Http, Request}
+import Std.Bytes
+import Std.Instant.{Instant}
+import Std.Http.Request.{Post}
+
+pub fn send(creds: Credentials, now: Instant) {
+  endpoint = AwsRuntime.resolve("com.amazonaws.lambda#AWSGirApiService", "us-east-1", [])
+  url = "#{endpoint.url}/test%2Fname?a=2&a=1"
+  body = Bytes.hex("00ff80")
+  headers = AwsRuntime.sign(creds, endpoint, now, "POST", url, endpoint.headers, body)
+  http <- Http
+  http.send(Request(method: Post, url:, headers:, body:))
+}

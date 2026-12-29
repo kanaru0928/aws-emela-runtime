@@ -1,0 +1,27 @@
+import Lib.{EndpointFailure}
+
+@test
+fn regional_variants() {
+  s3 = "com.amazonaws.s3#AmazonS3"
+  fips = ("UseFIPS", "true")
+  dual = ("UseDualStack", "true")
+  bucket = ("Bucket", "bucket")
+  assert Lib.resolve(
+    "com.amazonaws.cloudwatch#GraniteServiceVersion20100801",
+    "us-gov-west-1",
+    [fips, dual],
+  ).url
+    == "https://monitoring.us-gov-west-1.api.aws"
+  assert Lib.resolve("com.amazonaws.secretsmanager#secretsmanager", "us-east-1", [dual]).url
+    == "https://secretsmanager.us-east-1.amazonaws.com"
+  assert Lib.resolve(s3, "us-east-1", [bucket]).url == "https://bucket.s3.us-east-1.amazonaws.com"
+  assert Lib.resolve(s3, "us-east-1", [bucket, ("ForcePathStyle", "true")]).url
+    == "https://s3.us-east-1.amazonaws.com/bucket"
+  [
+    ("cn-north-1", [fips]),
+    ("us-east-1", [("Bucket", "bucket--usw2-az1--x-s3")]),
+    ("us-east-1", [dual, dual]),
+  ].each(|(region, params)| {
+    assert (Lib.resolve(s3, region, params).url escape { EndpointFailure -> "" }) == ""
+  })
+}

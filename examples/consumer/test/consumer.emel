@@ -1,0 +1,46 @@
+import Lib.{send}
+import AwsRuntime.{SigningFailure}
+import SmithyEmelaRuntime.Auth.{Provider, ConfigError}
+import Client.{Response, TestHttp, TestServer}
+import Std.Bytes
+import Std.Instant
+import Std.State.{State}
+
+@test
+fn configuration_lifetime() {
+  before = Instant.parse("2026-01-01T00:00:00.999Z")
+  end = Instant.parse("2026-01-01T00:00:01Z")
+  fixed = AwsRuntime.credentials("EXAMPLE", "secret", Some("session"), Some(end))
+  config = Auth.resolve(Auth.fixed(fixed))
+  assert AwsRuntime.expires_at(config) == Some(end)
+  reply = Response(status: 200, headers: [], body: Bytes.empty())
+  server = TestServer(respond: |_, _| reply, sent: [])
+  (_, after) = State.run(
+    server,
+    || with TestHttp {
+      _ = send(config, before)
+      _ = send(config, before)
+      assert (Some(send(config, end)) escape { SigningFailure -> None }) == None
+    },
+  )
+  assert after.sent.length() == 2
+  ep = AwsRuntime.resolve("com.amazonaws.lambda#AWSGirApiService", "us-east-1", [])
+  _ = after.sent.map(|request| {
+    assert request.url == "https://lambda.us-east-1.amazonaws.com/test%2Fname?a=2&a=1"
+    assert request.body == Bytes.hex("00ff80")
+    assert request.headers
+      == AwsRuntime.sign(config, ep, before, "POST", request.url, [], request.body)
+    assert request.headers.any(|(k, v)| k == "x-amz-security-token" && v == "session")
+  })
+  replacement = Auth.resolve(Auth.fixed(AwsRuntime.credentials("NEW", "secret", None, None)))
+  assert AwsRuntime.expires_at(replacement) == None
+  failed = Provider(load: || {
+    if True { fail ConfigError }
+    replacement
+  })
+  assert ({
+    _ = Auth.resolve(failed)
+    False
+  } escape { ConfigError -> True })
+  assert AwsRuntime.expires_at(config) == Some(end)
+}

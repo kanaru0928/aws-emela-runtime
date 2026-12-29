@@ -1,0 +1,192 @@
+import Text
+import Url.{Invalid}
+import Std.Bytes.{Bytes}
+import Std.Instant.{Instant}
+import Std.Map
+
+pub opaque type Credentials(access: String, secret: String, token: Option[String])
+pub type Scope(base: String, region: String, service: String)
+pub error InvalidCredentials
+pub error SigningFailure
+
+pub fn credentials(access: String, secret: String, token: Option[String]) -> Credentials
+  fails InvalidCredentials {
+  if (
+    !Text.matches(access, Text.alnum)
+      || !Text.printable(secret)
+      || !token.map(Text.printable).or(True)
+  ) {
+    fail InvalidCredentials
+  }
+  Credentials(access:, secret:, token:)
+}
+
+@external(js, "./crypto.mjs", "sha256")
+fn sha256(bytes: Bytes) -> Bytes uses {}
+
+@external(js, "./crypto.mjs", "hmacSha256")
+fn hmac_sha256(key: Bytes, bytes: Bytes) -> Bytes uses {}
+
+fn checked(digest: Bytes) -> Bytes fails Invalid {
+  if digest.size() != 32 { fail Invalid }
+  digest
+}
+
+fn hash(bytes: Bytes) {
+  checked(sha256(bytes)).to_hex()
+}
+
+fn query_string(query: String) -> String fails Invalid {
+  if query == "" {
+    ""
+  } else {
+    pairs = query.split("&").map(|part| {
+      pieces = part.split("=")
+      name = Url.decode(pieces.head().or(""))
+      if (
+        name == ""
+          || Text.one_of(
+            name.to_ascii_lowercase(),
+            [
+              "x-amz-algorithm",
+              "x-amz-credential",
+              "x-amz-date",
+              "x-amz-expires",
+              "x-amz-signedheaders",
+              "x-amz-signature",
+              "x-amz-security-token",
+            ],
+          )
+      ) {
+        fail Invalid
+      }
+      (Url.encode(name), Url.encode(Url.decode(pieces.tail().join("="))))
+    })
+    pairs.sort().map(|(name, value)| "#{name}=#{value}").join("&")
+  }
+}
+
+fn canonical_target(base: String, url: String, s3: Bool) {
+  root = Url.parse(base)
+  target = Url.parse(url)
+  prefix = if root.path.ends_with("/") { root.path } else { "#{root.path}/" }
+  if (
+    base.contains("?")
+      || !url.starts_with("#{target.origin}/")
+      || target.query.chars().any(|c| ["'", "\"", "<", ">"].any(|bad| c == bad))
+      || root.origin != target.origin
+      || (root.path != target.path && !target.path.starts_with(prefix))
+      || (!s3 && target.path.contains("//"))
+      || (target.origin.starts_with("https:") && target.host.ends_with(":443"))
+      || (target.origin.starts_with("http:") && target.host.ends_with(":80"))
+  ) {
+    fail Invalid
+  }
+  path = target.path.split("/").map(|part| {
+    Url.encode(if s3 { Url.decode(part) } else { part })
+  }).join("/")
+  (target.host, path, query_string(target.query))
+}
+
+fn header_map(headers: List[(String, String)], host: String, size: Int) {
+  reserved = [
+    "authorization",
+    "date",
+    "x-amz-date",
+    "x-amz-security-token",
+    "x-amz-content-sha256",
+    "connection",
+    "transfer-encoding",
+    "expect",
+    "upgrade",
+    "proxy-authorization",
+    "trailer",
+    "te",
+    "keep-alive",
+  ]
+  headers.fold(Map.empty(), |fields, (name, value)| {
+    key = name.to_ascii_lowercase()
+    if !Text.matches(
+      name,
+      |n| Text.alnum(n) || "!#$%&'*+-.^_`|~".contains(String.from_code_point(n).or("")),
+    ) {
+      fail Invalid
+    }
+    if (
+      !value.code_points().all(|n| n == 9 || (n >= 32 && n <= 126))
+        || Text.one_of(key, reserved)
+        || Map.contains(fields, key)
+        || (key == "host" && value != host)
+        || (key == "content-length" && value != Int.to_string(size))
+    ) {
+      fail Invalid
+    }
+    Map.insert(fields, key, value.trim())
+  })
+}
+
+fn canonical_value(value: String) {
+  value.split("\t").join(" ").split(" ").filter(|s| s != "").join(" ")
+}
+
+pub fn sign(
+  credentials: Credentials,
+  scope: Scope,
+  now: Instant,
+  method: String,
+  url: String,
+  headers: List[(String, String)],
+  body: Bytes,
+) -> List[(String, String)] fails SigningFailure {
+  signed_headers(credentials, scope, now, method, url, headers, body) escape {
+    Invalid -> fail SigningFailure
+  }
+}
+
+fn signed_headers(
+  credentials: Credentials,
+  scope: Scope,
+  now: Instant,
+  method: String,
+  url: String,
+  headers: List[(String, String)],
+  body: Bytes,
+) -> List[(String, String)] fails Invalid {
+  Scope(base:, region:, service:) = scope
+  Credentials(access:, secret:, token:) = credentials
+  if (
+    !Text.dns_label(service)
+      || !Text.dns_label(region)
+      || !Text.one_of(method, ["GET", "HEAD", "PUT", "POST", "PATCH", "DELETE", "OPTIONS"])
+      || ((method == "GET" || method == "HEAD") && !body.is_empty())
+  ) {
+    fail Invalid
+  }
+  s3 = service == "s3"
+  (host, path, query) = canonical_target(base, url, s3)
+  timestamp = Instant.to_string(now)
+  if timestamp.length() != 24 { fail Invalid }
+  day = timestamp.chars().take(10).join("").split("-").join("")
+  time = timestamp.chars().drop(11).take(8).join("").split(":").join("")
+  date = "#{day}T#{time}Z"
+  digest = hash(body)
+  fields = header_map(headers, host, body.size()).insert("host", host).insert("x-amz-date", date)
+  fields = if s3 { fields.insert("x-amz-content-sha256", digest) } else { fields }
+  fields = token match {
+    None        -> fields
+    Some(value) -> fields.insert("x-amz-security-token", value)
+  }
+  signed = fields.keys().join(";")
+  canonical = fields.to_list().map(|(key, value)| "#{key}:#{canonical_value(value)}\n").join("")
+  request = [method, path, query, canonical, signed, digest].join("\n")
+  scope = [day, region, service, "aws4_request"]
+  algorithm = "AWS4-HMAC-SHA256"
+  message = [algorithm, date, scope.join("/"), hash(Bytes.encode_utf8(request))].join("\n")
+  key = scope.fold(Bytes.encode_utf8("AWS4#{secret}"), |key, part| {
+    checked(hmac_sha256(key, Bytes.encode_utf8(part)))
+  })
+  signature = checked(hmac_sha256(key, Bytes.encode_utf8(message))).to_hex()
+  credential = "#{access}/#{scope.join("/")}"
+  auth = "#{algorithm} Credential=#{credential}, SignedHeaders=#{signed}, Signature=#{signature}"
+  fields.to_list().append([("authorization", auth)])
+}
