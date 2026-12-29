@@ -1,0 +1,133 @@
+import Lib.{Scope, SigningFailure, InvalidCredentials}
+import Std.Instant
+import Std.Bytes.{Bytes}
+
+@test
+fn s3_get_object_with_range() {
+  base = "https://examplebucket.s3.amazonaws.com"
+  creds = Lib.credentials("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", None)
+  ep = Scope(base:, region: "us-east-1", service: "s3")
+  now = Instant.parse("2013-05-24T00:00:00Z")
+  headers = Lib.sign(
+    creds,
+    ep,
+    now,
+    "GET",
+    "#{base}/test.txt",
+    [("Range", "bytes=0-9")],
+    Bytes.empty(),
+  )
+  assert headers.any(
+    |(key, value)| key == "authorization"
+      && value.ends_with(
+        "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41",
+      ),
+  )
+}
+
+fn signed(path: String, headers: List[(String, String)], body: Bytes) {
+  base = "https://example.org:8443"
+  ep = Scope(base:, region: "us-west-2", service: "lambda")
+  now = Instant.parse("2026-12-01T12:00:00Z")
+  creds = Lib.credentials("KEY", "secret", Some("session"))
+  Lib.sign(creds, ep, now, "POST", "#{base}#{path}", headers, body) escape { SigningFailure -> [] }
+}
+
+@test
+fn encoded_path_repeated_query_binary_body_and_port() {
+  body = Bytes.hex("00ff80")
+  path = "/a%2Fb?x=2&x=1&flag"
+  headers = signed(path, [], body)
+  assert headers.any(|(k, v)| k == "host" && v == "example.org:8443")
+  assert headers == signed("/a%2Fb?flag=&x=1&x=2", [], body)
+  assert headers != signed("/a/b?x=2&x=1&flag", [], body)
+  assert headers != signed("/a%2Fb?x=1&flag", [], body)
+  assert headers != signed(path, [], Bytes.hex("00ff"))
+}
+
+@test
+fn ambiguous_requests() {
+  body = Bytes.hex("00ff80")
+  [
+    "",
+    "/?q=\"",
+    "/?q='",
+    "/%zz",
+    "/a/../b",
+    "/#fragment",
+    "/?X-Amz-Signature=old",
+    "@example.org/",
+  ].each(|path| {
+    assert signed(path, [], body) == []
+  })
+  [
+    [("HOST", "example.org")],
+    [("X-Amz-Date", "now")],
+    [("X", "a"), ("x", "b")],
+    [("Content-Length", "1")],
+    [("x", "bad\r\n")],
+  ].each(|headers| {
+    assert signed("/", headers, body) == []
+  })
+}
+
+@test
+fn aws_get_vanilla() {
+  creds = Lib.credentials("AKIDEXAMPLE", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", None)
+  base = "https://example.amazonaws.com"
+  endpoint = Scope(base:, region: "us-east-1", service: "service")
+  now = Instant.parse("2015-08-30T12:36:00Z")
+  result = Lib.sign(creds, endpoint, now, "GET", "#{base}/", [], Bytes.empty())
+  assert result
+    == [
+      ("host", "example.amazonaws.com"),
+      ("x-amz-date", "20150830T123600Z"),
+      (
+        "authorization",
+        "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/service/aws4_request, SignedHeaders=host;x-amz-date, Signature=5fa00fa31553b73ebf1942676e86291e8372ff2a2260956d9b8aae1d763fbf31",
+      ),
+    ]
+}
+
+@test
+fn malformed_credentials() {
+  [
+    ("", "secret", None),
+    ("A/B", "secret", None),
+    ("KEY", "", None),
+    ("KEY", "secret", Some("")),
+    ("KEY", "secret", Some("bad\ntoken")),
+  ].each(|(id, secret, token)| {
+    assert ({
+      _ = Lib.credentials(id, secret, token)
+      False
+    } escape { InvalidCredentials -> True })
+  })
+}
+
+@test
+fn invalid_authority_and_headers() {
+  now = Instant.parse("2015-08-30T12:36:00Z")
+  creds = Lib.credentials("KEY", "secret", None)
+  [
+    "example.org:65536",
+    "example.org:",
+    "[::1",
+    "[1:2:3]",
+    "[a::b::c]",
+    "a@example.org",
+    "127.1",
+  ].each(|host| {
+    base = "https://#{host}"
+    scope = Scope(base:, region: "us-east-1", service: "service")
+    assert (Lib.sign(creds, scope, now, "GET", "#{base}/", [], Bytes.empty()) escape {
+      SigningFailure -> []
+    })
+      == []
+  })
+  assert signed("/", [("bad name", "v")], Bytes.empty()) == []
+  assert signed("/", [("x:header", "v")], Bytes.empty()) == []
+  ep = Scope(base: "https://[::1]:8443", region: "us-east-1", service: "service")
+  headers = Lib.sign(creds, ep, now, "GET", "#{ep.base}/", [], Bytes.empty())
+  assert headers.any(|(k, v)| k == "host" && v == "[::1]:8443")
+}

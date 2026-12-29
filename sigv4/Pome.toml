@@ -1,0 +1,5 @@
+[pome]
+name = "github.com/kanaru0928/aws-emela-runtime/sigv4"
+version = "0.1.0"
+emela = "0.29.2"
+module = "SigV4"

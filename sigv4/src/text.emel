@@ -1,0 +1,30 @@
+pub fn digit(n: Int) {
+  n >= 48 && n <= 57
+}
+
+pub fn lower(n: Int) {
+  n >= 97 && n <= 122
+}
+
+pub fn alnum(n: Int) {
+  lower(n) || digit(n) || (n >= 65 && n <= 90)
+}
+
+pub fn matches(value: String, predicate: fn(Int) -> Bool) {
+  value != "" && List.all(String.code_points(value), predicate)
+}
+
+pub fn printable(value: String) {
+  matches(value, |n| n >= 33 && n <= 126)
+}
+
+pub fn dns_label(value: String) {
+  String.length(value) <= 63
+    && !String.starts_with(value, "-")
+    && !String.ends_with(value, "-")
+    && matches(value, |n| lower(n) || digit(n) || n == 45)
+}
+
+pub fn one_of(value: String, choices: List[String]) {
+  choices.any(|s| s == value)
+}

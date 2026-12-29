@@ -1,0 +1,127 @@
+import Text
+import Std.Bytes
+
+pub error Invalid
+pub type Target(origin: String, host: String, hostname: String, path: String, query: String)
+
+fn ipv4(host: String) {
+  parts = host.split(".")
+  parts.length() == 4
+    && parts.all(|part| {
+      n = Int.parse(part) escape { _ -> -1 }
+      n >= 0 && n <= 255 && Int.to_string(n) == part
+    })
+}
+
+fn ipv6(address: String) {
+  pieces = address.split(":")
+  last = pieces.last().or("")
+  # 末尾の IPv4 表記は 16 ビットのグループ 2 個に相当する。
+  expanded = if ipv4(last) {
+    prefix = pieces.take(pieces.length() - 1).join(":")
+    "#{prefix}:0:0"
+  } else {
+    address
+  }
+  halves = expanded.split("::")
+  groups = halves.flat_map(|half| if half == "" { [] } else { half.split(":") })
+  valid_count = (
+    (halves.length() == 2 && groups.length() < 8) || (halves.length() == 1 && groups.length() == 8)
+  )
+  valid_count
+    && groups.all(|part| {
+      part != "" && part.length() <= 4 && part.chars().all(|c| "0123456789abcdefABCDEF".contains(c))
+    })
+}
+
+fn authority(value: String) -> String fails Invalid {
+  (host, port) = if value.starts_with("[") {
+    value.split("]") match {
+      [ip, suffix] -> {
+        if !ipv6(ip.chars().tail().join("")) { fail Invalid }
+        ("#{ip}]", suffix)
+      }
+      _ -> fail Invalid
+    }
+  } else {
+    value.split(":") match {
+      [name]         -> (name, "")
+      [name, number] -> (name, ":#{number}")
+      _              -> fail Invalid
+    }
+  }
+  if port != "" {
+    n = Int.parse(String.concat(port.chars().tail())) escape { _ -> fail Invalid }
+    if n < 0 || n > 65535 || port != ":#{n}" { fail Invalid }
+  }
+  if !host.starts_with("[") {
+    labels = host.split(".")
+    if !labels.all(Text.dns_label) { fail Invalid }
+    # fetch は短縮形や 8/16 進数の IPv4 を別の文字列に正規化する。
+    last = labels.last().or("")
+    if Text.matches(last, Text.digit) || last.starts_with("0x") {
+      if !ipv4(host) { fail Invalid }
+    }
+  }
+  host
+}
+
+pub fn parse(url: String) -> Target fails Invalid {
+  (base, query) = url.split("?") match {
+    [base, ..rest] -> (base, String.join(rest, "?"))
+    _              -> fail Invalid
+  }
+  if url.contains("#") || url.contains("\\") || !Text.printable(url) { fail Invalid }
+  base.split("/") match {
+    [scheme, "", host, ..parts] -> {
+      if !Text.one_of(scheme, ["https:", "http:"]) { fail Invalid }
+      origin = "#{scheme}//#{host}"
+      path = "/#{String.join(parts, "/")}"
+      if !path.code_points().all(|n| {
+        Text.alnum(n) || "-._~%!$&'()*+,;=/:@".contains(String.from_code_point(n).or(""))
+      }) {
+        fail Invalid
+      }
+      _ = unescape(Bytes.encode_utf8(path).to_list(), [])
+      hostname = authority(host)
+      if parts.any(|part| {
+        dots = part.to_ascii_lowercase().split("%2e").join(".")
+        dots == "." || dots == ".."
+      }) {
+        fail Invalid
+      }
+      Target(origin:, host:, hostname:, path:, query:)
+    }
+    _ -> fail Invalid
+  }
+}
+
+fn unescape(bytes: List[Int], acc: List[Int]) -> List[Int] fails Invalid {
+  bytes match {
+    []          -> acc.reverse()
+    [37, a, b, ..rest] -> {
+      hex = String.append(String.from_code_point(a).or(""), String.from_code_point(b).or(""))
+      raw = Bytes.from_hex(hex).or_fail(Invalid)
+      unescape(rest, [Bytes.get(raw, 0).or_fail(Invalid), ..acc])
+    }
+    [37, ..]    -> fail Invalid
+    [n, ..rest] -> unescape(rest, [n, ..acc])
+  }
+}
+
+pub fn decode(value: String) -> String fails Invalid {
+  bytes = unescape(Bytes.encode_utf8(value).to_list(), [])
+  Bytes.from_list(bytes).and_then(Bytes.decode_utf8).or_fail(Invalid)
+}
+
+pub fn encode(value: String) {
+  Bytes.encode_utf8(value).to_list().map(|n| {
+    char = String.from_code_point(n).or("")
+    if Text.alnum(n) || "-._~".contains(char) {
+      char
+    } else {
+      hex = Bytes.from_list([n]).or(Bytes.empty()).to_hex().to_ascii_uppercase()
+      "%#{hex}"
+    }
+  }).join("")
+}
